@@ -1,0 +1,91 @@
+name: Conformance Issue Trigger
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+jobs:
+  create-issues:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+
+    steps:
+      - name: Resolve PR data
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Fetch body via CLI to safely handle special characters
+          PR_BODY=$(gh pr view "$PR_NUMBER" --repo "${{ github.repository }}" --json body --jq '.body')
+
+          {
+            echo "pr_title=${{ github.event.pull_request.title }}"
+            echo "pr_number=${PR_NUMBER}"
+            echo "pr_url=${{ github.event.pull_request.html_url }}"
+            echo "pr_body<<PR_BODY_EOF"
+            echo "${PR_BODY}"
+            echo "PR_BODY_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create issue in test-source
+        id: source-issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ steps.pr.outputs.pr_title }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+          PR_BODY: ${{ steps.pr.outputs.pr_body }}
+        run: |
+          ISSUE_BODY="## Conformance Tracking — Source
+
+          **Triggered by PR:** [#${PR_NUMBER} — ${PR_TITLE}](${PR_URL})
+
+          ### PR Description
+          ${PR_BODY}"
+
+          ISSUE_URL=$(gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "Conformance-${PR_TITLE}" \
+            --body "$ISSUE_BODY")
+
+          ISSUE_NUMBER=$(echo "$ISSUE_URL" | grep -oE '[0-9]+$')
+          echo "url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
+          echo "number=${ISSUE_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "Created source issue #${ISSUE_NUMBER}: ${ISSUE_URL}"
+
+      - name: Create issue in test-dest
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          PR_TITLE: ${{ steps.pr.outputs.pr_title }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+          SOURCE_ISSUE_NUMBER: ${{ steps.source-issue.outputs.number }}
+          SOURCE_ISSUE_URL: ${{ steps.source-issue.outputs.url }}
+        run: |
+          DEST_REPO="${{ github.repository_owner }}/test-dest"
+
+          ISSUE_BODY="## Conformance Tracking — Destination
+
+          | Field | Value |
+          |-------|-------|
+          | **Source Repo PR** | [#${PR_NUMBER} — ${PR_TITLE}](${PR_URL}) |
+          | **Source Repo Issue** | [#${SOURCE_ISSUE_NUMBER}](${SOURCE_ISSUE_URL}) |
+
+          > Closing this issue will automatically close the linked issue in the source repo.
+
+          <!-- SOURCE-METADATA
+          source-repo: ${{ github.repository }}
+          source-issue: ${SOURCE_ISSUE_NUMBER}
+          source-pr: ${PR_NUMBER}
+          -->"
+
+          DEST_ISSUE_URL=$(gh issue create \
+            --repo "$DEST_REPO" \
+            --title "Conformance-${PR_TITLE}" \
+            --body "$ISSUE_BODY")
+
+          echo "Created dest issue: ${DEST_ISSUE_URL}"
