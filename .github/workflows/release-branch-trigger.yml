@@ -1,0 +1,84 @@
+name: Release Branch Trigger
+
+on:
+  push:
+    # 'release/**' matches every branch whose name starts with 'release/',
+    # including nested names like release/1.2/hotfix.
+    branches:
+      - 'release/**'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch name to forward (for testing without pushing to a release/* branch)'
+        required: true
+        type: string
+
+# Serialise triggers per branch so two quick pushes cannot race in test-dest.
+concurrency:
+  group: release-branch-trigger-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  trigger-dest-workflow:
+    runs-on: ubuntu-latest
+
+    env:
+      DEST_REPO: ${{ github.repository_owner }}/test-dest
+      DEST_WORKFLOW: release-branch-callable.yml
+      DEST_REF: main
+
+    steps:
+      - name: Resolve branch name
+        id: vars
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "branch=${{ inputs.branch }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "branch=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+      
+      - name: Trigger callable workflow in test-dest
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          BRANCH: ${{ steps.vars.outputs.branch }}
+          SOURCE_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          gh workflow run "$DEST_WORKFLOW" \
+            --repo "$DEST_REPO" \
+            --ref "$DEST_REF" \
+            --field branch="$BRANCH" \
+            --field source_repo="$SOURCE_REPO" \
+            --field commit_sha="$COMMIT_SHA"
+          
+          echo "Dispatched ${DEST_REPO} / ${DEST_WORKFLOW} for branch '${BRANCH}'"
+
+      - name: Report dispatched run
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          BRANCH: ${{ steps.vars.outputs.branch }}
+        run: |
+          # gh workflow run does not return a run id, so poll briefly for it.
+          RUN_URL=""
+          for _ in 1 2 3 4 5 6; do
+            sleep 5
+            RUN_URL=$(gh run list \
+              --repo "$DEST_REPO" \
+              --workflow "$DEST_WORKFLOW" \
+              --event workflow_dispatch \
+              --limit 1 \
+              --json url \
+              --jq '.[0].url // empty')
+            [ -n "$RUN_URL" ] && break
+          done
+
+          if [ -z "$RUN_URL" ]; then
+            RUN_URL="${{ github.server_url }}/${DEST_REPO}/actions/workflows/${DEST_WORKFLOW}"
+            echo "::warning::Could not resolve the dispatched run; see ${RUN_URL}"
+          fi
+          
+          {
+            echo "## Release Branch Trigger"
+            echo
+            echo "Forwarded branch \`${BRANCH}\` to [${DEST_REPO}](${RUN_URL})."
+          } >> "$GITHUB_STEP_SUMMARY"
